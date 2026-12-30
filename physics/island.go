@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/z46-dev/gamelib/vector"
 	"golang.org/x/exp/constraints"
 )
 
@@ -34,6 +35,12 @@ func findIslandRoot(parent []int, index int) (root int) {
 		parent[index] = root
 		index = next
 	}
+	return
+}
+
+// Floors do not couple resting bodies. Keep constrained anchors together for parallel solves.
+func participatesInIsland(parent, rank []int, index int, kind BodyType) (active bool) {
+	active = kind == DynamicBody || parent[index] != index || rank[index] != 0
 	return
 }
 
@@ -68,9 +75,6 @@ func (w *World2[T]) buildIslands() (islands []island2[T]) {
 		w.islandLookup[i] = -1
 	}
 	var parent, rank []int = w.islandParent, w.islandRank
-	for i := range w.Contacts {
-		joinIsland(parent, rank, w.Contacts[i].First.islandIndex, w.Contacts[i].Second.islandIndex)
-	}
 	for _, c := range w.distanceConstraints {
 		if !c.Broken {
 			joinIsland(parent, rank, c.First.islandIndex, c.Second.islandIndex)
@@ -84,6 +88,12 @@ func (w *World2[T]) buildIslands() (islands []island2[T]) {
 	for _, c := range w.areaConstraints {
 		joinIsland(parent, rank, c.First.islandIndex, c.Second.islandIndex)
 		joinIsland(parent, rank, c.First.islandIndex, c.Third.islandIndex)
+	}
+	for i := range w.Contacts {
+		var first, second *Body2[T] = w.Contacts[i].First, w.Contacts[i].Second
+		if !first.Sensor && !second.Sensor && participatesInIsland(parent, rank, first.islandIndex, first.Type) && participatesInIsland(parent, rank, second.islandIndex, second.Type) {
+			joinIsland(parent, rank, first.islandIndex, second.islandIndex)
+		}
 	}
 	for i := range w.islands {
 		w.islands[i].bodies = w.islands[i].bodies[:0]
@@ -194,9 +204,6 @@ func (w *World3[T]) buildIslands() (islands []island3[T]) {
 		w.islandLookup[i] = -1
 	}
 	var parent, rank []int = w.islandParent, w.islandRank
-	for i := range w.Contacts {
-		joinIsland(parent, rank, w.Contacts[i].First.islandIndex, w.Contacts[i].Second.islandIndex)
-	}
 	for _, c := range w.distanceConstraints {
 		if !c.Broken {
 			joinIsland(parent, rank, c.First.islandIndex, c.Second.islandIndex)
@@ -211,6 +218,12 @@ func (w *World3[T]) buildIslands() (islands []island3[T]) {
 		joinIsland(parent, rank, c.First.islandIndex, c.Second.islandIndex)
 		joinIsland(parent, rank, c.First.islandIndex, c.Third.islandIndex)
 		joinIsland(parent, rank, c.First.islandIndex, c.Fourth.islandIndex)
+	}
+	for i := range w.Contacts {
+		var first, second *Body3[T] = w.Contacts[i].First, w.Contacts[i].Second
+		if !first.Sensor && !second.Sensor && participatesInIsland(parent, rank, first.islandIndex, first.Type) && participatesInIsland(parent, rank, second.islandIndex, second.Type) {
+			joinIsland(parent, rank, first.islandIndex, second.islandIndex)
+		}
 	}
 	for i := range w.islands {
 		w.islands[i].bodies = w.islands[i].bodies[:0]
@@ -349,10 +362,28 @@ func (w *World2[T]) solveIslands(islands []island2[T], dt T) {
 }
 
 func (w *World2[T]) solveIsland(island *island2[T], dt T) {
+	if island.bodies[0].Sleeping {
+		return
+	}
 	for range w.Config.VelocityIterations {
 		for _, contact := range island.contacts {
 			resolveVelocity2(&w.Contacts[contact])
 		}
+		for _, constraint := range island.distances {
+			if constraint.Compliance == 0 {
+				constraint.solveVelocity(1)
+			}
+		}
+	}
+	// The broad phase used predicted motion. Advance contacts with their solved velocities.
+	for _, body := range island.bodies {
+		var change vector.Vec2[T] = *body.Velocity.Subbed(&body.predictedVelocity).Mul(dt)
+		// Keep fast impacts at their detected contact instead of reflecting a full step early.
+		if change.SquaredLength() > w.Config.PenetrationSlop*w.Config.PenetrationSlop {
+			continue
+		}
+		body.Position.Add(&change)
+		body.Rotation += (body.AngularVelocity - body.predictedAngularVelocity) * dt
 	}
 	for range w.Config.PositionIterations {
 		for _, contact := range island.contacts {
@@ -369,7 +400,9 @@ func (w *World2[T]) solveIsland(island *island2[T], dt T) {
 		}
 	}
 	for _, constraint := range island.distances {
-		constraint.damp()
+		if constraint.Compliance > 0 && constraint.Damping > 0 {
+			constraint.solveVelocity(constraint.Damping)
+		}
 	}
 	for _, constraint := range island.angular {
 		constraint.damp()
@@ -394,9 +427,17 @@ func (w *World3[T]) solveIslands(islands []island3[T], dt T) {
 }
 
 func (w *World3[T]) solveIsland(island *island3[T], dt T) {
+	if island.bodies[0].Sleeping {
+		return
+	}
 	for range w.Config.VelocityIterations {
 		for _, contact := range island.contacts {
 			resolveVelocity3(&w.Contacts[contact])
+		}
+		for _, constraint := range island.distances {
+			if constraint.Compliance == 0 {
+				constraint.solveVelocity(1)
+			}
 		}
 	}
 	for range w.Config.PositionIterations {
@@ -414,7 +455,9 @@ func (w *World3[T]) solveIsland(island *island3[T], dt T) {
 		}
 	}
 	for _, constraint := range island.distances {
-		constraint.damp()
+		if constraint.Compliance > 0 && constraint.Damping > 0 {
+			constraint.solveVelocity(constraint.Damping)
+		}
 	}
 	for _, constraint := range island.angular {
 		constraint.damp()

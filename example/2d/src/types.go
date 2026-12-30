@@ -25,7 +25,6 @@ type (
 		ID     uint64
 		Body   *physics.Body2[float64]
 		Radius float64
-		Bound  float64
 		Points []vector.Vec2[float64]
 		Color  string
 	}

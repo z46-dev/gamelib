@@ -13,7 +13,7 @@ import (
 type (
 	contactPair struct {
 		first, second BodyID
-		feature       uint32
+		feature       int
 	}
 
 	cachedContact2[T constraints.Float] struct {
@@ -52,6 +52,8 @@ type (
 		Sensor, FixedRotation, Disabled, Continuous bool
 		Sleeping                                    bool
 
+		predictedVelocity                          vector.Vec2[T]
+		predictedAngularVelocity                   T
 		mass, inverseMass, inertia, inverseInertia T
 		sleepTime                                  T
 		islandIndex                                int
@@ -65,7 +67,7 @@ type (
 		Penetration   T
 
 		pair                          contactPair
-		manifoldCount                 int
+		firstAnchor, secondAnchor     vector.Vec2[T]
 		normalImpulse, tangentImpulse T
 		restitutionBias               T
 	}
@@ -325,6 +327,7 @@ func (b *Body2[T]) Wake() {
 func (b *Body2[T]) Sleep() {
 	if b.Type == DynamicBody {
 		b.Sleeping = true
+		b.predictedVelocity, b.predictedAngularVelocity = vector.Vec2[T]{}, 0
 		b.Velocity, b.Force = vector.Vec2[T]{}, vector.Vec2[T]{}
 		b.AngularVelocity, b.Torque = 0, 0
 	}
@@ -468,6 +471,7 @@ func (b *Body2[T]) integrate(config WorldConfig[T], dt T) {
 		b.Velocity.Y /= 1 + b.LinearDamping*dt
 		b.AngularVelocity /= 1 + b.AngularDamping*dt
 	}
+	b.predictedVelocity, b.predictedAngularVelocity = b.Velocity, b.AngularVelocity
 	b.Position.X += b.Velocity.X * dt
 	b.Position.Y += b.Velocity.Y * dt
 	b.Rotation += b.AngularVelocity * dt
@@ -518,16 +522,15 @@ func (w *World2[T]) buildContacts() {
 			manifold, contactCount = collideBodyManifold2(bodyA, bodyB)
 			for contactIndex := range contactCount { // #nosec G602 -- collideBodyManifold2 returns a count bounded by the fixed manifold length.
 				contact = manifold[contactIndex]
-				contact.manifoldCount = contactCount
-				if second.Sleeping {
+				if second.Sleeping && !first.Sensor && !second.Sensor {
 					second.Wake()
 				}
-				var firstAnchor, secondAnchor vector.Vec2[T] = contactLocalAnchor2(contact.First, contact.Point), contactLocalAnchor2(contact.Second, contact.Point)
-				contact.pair = contactPair{first: bodyA.ID, second: bodyB.ID, feature: contactFeature2(firstAnchor, secondAnchor)}
+				contact.firstAnchor, contact.secondAnchor = contactLocalAnchor2(contact.First, contact.Point), contactLocalAnchor2(contact.Second, contact.Point)
+				contact.pair.first, contact.pair.second = bodyA.ID, bodyB.ID
 				var persistent bool
 				if cached, found := w.contactCache[contact.pair]; found && cached.normalX*contact.Normal.X+cached.normalY*contact.Normal.Y > 0.9 {
 					persistent = true
-					if w.Config.EnableWarmStarting && anchorsMatch2(cached, firstAnchor, secondAnchor) {
+					if w.Config.EnableWarmStarting && anchorsMatch2(cached, contact.firstAnchor, contact.secondAnchor, w.Config.PenetrationSlop) {
 						contact.normalImpulse, contact.tangentImpulse = cached.normalImpulse, cached.tangentImpulse
 					}
 				}
@@ -583,110 +586,107 @@ func collidePolygons2[T constraints.Float](firstBody, secondBody *Body2[T], firs
 	if resolution == nil {
 		return
 	}
+	if !first.Polygon.IsConvex() || !second.Polygon.IsConvex() {
+		if contacts, count = concaveContacts2(firstBody, secondBody, first, second); count > 0 {
+			return
+		}
+	}
 	var penetration T = resolution.Length()
 	if penetration <= 0 {
 		return
 	}
 	var normal vector.Vec2[T] = vector.Vec2[T]{X: -resolution.X / penetration, Y: -resolution.Y / penetration}
-	var candidates []vector.Vec2[T] = polygonIntersectionPoints2(first.Polygon.Points, second.Polygon.Points)
-	if len(candidates) == 0 {
-		candidates = append(candidates, polygonContactPoint2(first, second, normal))
-	}
-	var tangent vector.Vec2[T] = vector.Vec2[T]{X: -normal.Y, Y: normal.X}
-	var minimumIndex, maximumIndex int
-	var minimum, maximum T = candidates[0].Dot(&tangent), candidates[0].Dot(&tangent)
-	for index := 1; index < len(candidates); index++ {
-		var projection T = candidates[index].Dot(&tangent)
-		if projection < minimum {
-			minimum, minimumIndex = projection, index
+	// Clip each vertex against the opposing edges along the contact normal.
+	// A tilted face has a different penetration at each end.
+	var (
+		tangent          vector.Vec2[T] = vector.Vec2[T]{X: -normal.Y, Y: normal.X}
+		minimum, maximum T
+	)
+	for side, source := range []*Polygon2[T]{first, second} {
+		var (
+			target    *Polygon2[T] = second
+			direction T            = 1
+		)
+		if side == 1 {
+			target, direction = first, -1
 		}
-		if projection > maximum {
-			maximum, maximumIndex = projection, index
+		for _, vertex := range source.Polygon.Points {
+			var projection T = vertex.Dot(&tangent)
+			for index, start := range target.Polygon.Points {
+				var (
+					end  *vector.Vec2[T] = target.Polygon.Points[(index+1)%len(target.Polygon.Points)]
+					a, b T               = start.Dot(&tangent), end.Dot(&tangent)
+				)
+				if a == b || projection < min(a, b) || projection > max(a, b) {
+					continue
+				}
+				var (
+					ratio    T              = (projection - a) / (b - a)
+					opposite vector.Vec2[T] = vector.Vec2[T]{X: start.X + ratio*(end.X-start.X), Y: start.Y + ratio*(end.Y-start.Y)}
+					depth    T              = direction * (vertex.Dot(&normal) - opposite.Dot(&normal))
+				)
+				if depth <= 0 || depth > penetration+1e-5 {
+					continue
+				}
+				var contact Contact2[T] = Contact2[T]{First: firstBody, Second: secondBody, Normal: normal, Point: *opposite.Add(vertex).Mul(.5), Penetration: depth}
+				if count == 0 || projection < minimum {
+					contacts[0], minimum = contact, projection
+				}
+				if count == 0 || projection > maximum {
+					contacts[1], maximum = contact, projection
+					contacts[1].pair.feature = 1
+				}
+				count = 1
+			}
 		}
 	}
-	contacts[0] = Contact2[T]{First: firstBody, Second: secondBody, Point: candidates[minimumIndex], Normal: normal, Penetration: penetration}
-	count = 1
-	if maximumIndex != minimumIndex && maximum-minimum > T(1e-5) {
-		contacts[1] = Contact2[T]{First: firstBody, Second: secondBody, Point: candidates[maximumIndex], Normal: normal, Penetration: penetration}
+	if count == 0 {
+		contacts[0] = Contact2[T]{First: firstBody, Second: secondBody, Normal: normal, Point: polygonContactPoint2(first, second, normal), Penetration: penetration}
+		count = 1
+	} else if maximum-minimum > 1e-5 {
 		count = 2
 	}
 	return
 }
 
-// polygonIntersectionPoints2 collects vertices and edge crossings in the overlap region.
-func polygonIntersectionPoints2[T constraints.Float](first, second []*vector.Vec2[T]) (points []vector.Vec2[T]) {
-	for _, point := range first {
-		if pointInsidePolygon2(*point, second) {
-			points = appendUniquePoint2(points, *point)
+// concaveContacts2 uses the outline, since internal triangulation edges cannot support a body.
+func concaveContacts2[T constraints.Float](firstBody, secondBody *Body2[T], first, second *Polygon2[T]) (contacts [2]Contact2[T], count int) {
+	for side, source := range []*Polygon2[T]{first, second} {
+		var target *Polygon2[T] = second
+		if side == 1 {
+			target = first
 		}
-	}
-	for _, point := range second {
-		if pointInsidePolygon2(*point, first) {
-			points = appendUniquePoint2(points, *point)
-		}
-	}
-	for firstIndex := range first {
-		for secondIndex := range second {
-			var point vector.Vec2[T]
-			var intersects bool
-			point, intersects = segmentIntersection2(*first[firstIndex], *first[(firstIndex+1)%len(first)], *second[secondIndex], *second[(secondIndex+1)%len(second)])
-			if intersects {
-				points = appendUniquePoint2(points, point)
+		for index, vertex := range source.Polygon.Points {
+			if !target.Polygon.PointIsInside(vertex) {
+				continue
 			}
+			var contact Contact2[T] = Contact2[T]{First: firstBody, Second: secondBody}
+			contact.Point, contact.Normal, contact.Penetration, _ = collideCirclePolygon2(&Circle2[T]{Position: *vertex}, target)
+			if contact.Penetration <= 0 {
+				continue
+			}
+			contact.pair.feature = index + 2
+			if side == 1 {
+				contact.pair.feature = -contact.pair.feature
+				contact.Normal.Mul(-1)
+			}
+			contact.Point.Add(vertex).Mul(.5)
+			if contact.Penetration > contacts[0].Penetration {
+				contacts[1], contacts[0] = contacts[0], contact
+			} else if contact.Penetration > contacts[1].Penetration {
+				contacts[1] = contact
+			}
+			count = min(2, count+1)
 		}
 	}
-	return
-}
-
-func pointInsidePolygon2[T constraints.Float](point vector.Vec2[T], polygon []*vector.Vec2[T]) (inside bool) {
-	for index, previous := 0, len(polygon)-1; index < len(polygon); previous, index = index, index+1 {
-		var first, second *vector.Vec2[T] = polygon[index], polygon[previous]
-		if (first.Y > point.Y) != (second.Y > point.Y) && point.X < (second.X-first.X)*(point.Y-first.Y)/(second.Y-first.Y)+first.X {
-			inside = !inside
-		}
-	}
-	return
-}
-
-func segmentIntersection2[T constraints.Float](a, b, c, d vector.Vec2[T]) (point vector.Vec2[T], intersects bool) {
-	var (
-		abX, abY    T = b.X - a.X, b.Y - a.Y
-		cdX, cdY    T = d.X - c.X, d.Y - c.Y
-		denominator T = abX*cdY - abY*cdX
-	)
-	if math.Abs(float64(denominator)) <= 1e-9 {
-		return
-	}
-	var (
-		acX, acY    T = c.X - a.X, c.Y - a.Y
-		firstRatio  T = (acX*cdY - acY*cdX) / denominator
-		secondRatio T = (acX*abY - acY*abX) / denominator
-	)
-	if firstRatio < 0 || firstRatio > 1 || secondRatio < 0 || secondRatio > 1 {
-		return
-	}
-	point = vector.Vec2[T]{X: a.X + abX*firstRatio, Y: a.Y + abY*firstRatio}
-	intersects = true
-	return
-}
-
-func appendUniquePoint2[T constraints.Float](points []vector.Vec2[T], point vector.Vec2[T]) (result []vector.Vec2[T]) {
-	for index := range points {
-		var dx, dy T = points[index].X - point.X, points[index].Y - point.Y
-		if dx*dx+dy*dy <= T(1e-8) {
-			result = points
-			return
-		}
-	}
-	result = append(points, point)
 	return
 }
 
 // storeContactCache retains solved impulses and removes contacts absent this step.
 func (w *World2[T]) storeContactCache() {
 	for i := range w.Contacts {
-		var firstAnchor, secondAnchor vector.Vec2[T] = contactLocalAnchor2(w.Contacts[i].First, w.Contacts[i].Point), contactLocalAnchor2(w.Contacts[i].Second, w.Contacts[i].Point)
-		w.contactCache[w.Contacts[i].pair] = cachedContact2[T]{normalImpulse: w.Contacts[i].normalImpulse, tangentImpulse: w.Contacts[i].tangentImpulse, normalX: w.Contacts[i].Normal.X, normalY: w.Contacts[i].Normal.Y, firstAnchorX: firstAnchor.X, firstAnchorY: firstAnchor.Y, secondAnchorX: secondAnchor.X, secondAnchorY: secondAnchor.Y, generation: w.generation}
+		var contact *Contact2[T] = &w.Contacts[i]
+		w.contactCache[contact.pair] = cachedContact2[T]{normalImpulse: contact.normalImpulse, tangentImpulse: contact.tangentImpulse, normalX: contact.Normal.X, normalY: contact.Normal.Y, firstAnchorX: contact.firstAnchor.X, firstAnchorY: contact.firstAnchor.Y, secondAnchorX: contact.secondAnchor.X, secondAnchorY: contact.secondAnchor.Y, generation: w.generation}
 	}
 	for pair, cached := range w.contactCache {
 		if cached.generation != w.generation {
@@ -702,9 +702,9 @@ func contactLocalAnchor2[T constraints.Float](body *Body2[T], point vector.Vec2[
 	return
 }
 
-func anchorsMatch2[T constraints.Float](cached cachedContact2[T], first, second vector.Vec2[T]) (matches bool) {
+func anchorsMatch2[T constraints.Float](cached cachedContact2[T], first, second vector.Vec2[T], slop T) (matches bool) {
 	var firstX, firstY, secondX, secondY T = first.X - cached.firstAnchorX, first.Y - cached.firstAnchorY, second.X - cached.secondAnchorX, second.Y - cached.secondAnchorY
-	matches = firstX*firstX+firstY*firstY < .0025 && secondX*secondX+secondY*secondY < .0025
+	matches = max(firstX*firstX+firstY*firstY, secondX*secondX+secondY*secondY) < max(.0025, 25*slop*slop)
 	return
 }
 
@@ -723,15 +723,6 @@ func contactRestitutionBias2[T constraints.Float](contact *Contact2[T], threshol
 	return
 }
 
-func contactFeature2[T constraints.Float](first, second vector.Vec2[T]) (feature uint32) {
-	feature = 2166136261
-	for _, value := range []T{first.X, first.Y, second.X, second.Y} {
-		feature ^= uint32(int32(math.Round(float64(value) * 1000))) // #nosec G115 -- signed coordinate bits are intentionally folded into the FNV-style hash.
-		feature *= 16777619
-	}
-	return
-}
-
 // collideBodies2 dispatches supported two-dimensional shape pairs.
 func collideBodies2[T constraints.Float](first, second *Body2[T]) (contact Contact2[T], hit bool) {
 	contact.First, contact.Second = first, second
@@ -743,19 +734,6 @@ func collideBodies2[T constraints.Float](first, second *Body2[T]) (contact Conta
 	}
 	var firstPolygon, firstPolygonOK = first.Shape.(*Polygon2[T])
 	var secondPolygon, secondPolygonOK = second.Shape.(*Polygon2[T])
-	if firstPolygonOK && secondPolygonOK {
-		var resolution *vector.Vec2[T] = poly.ResolveTwoPolygons(firstPolygon.Polygon, secondPolygon.Polygon)
-		if resolution == nil {
-			return
-		}
-		contact.Penetration = resolution.Length()
-		if contact.Penetration > 0 {
-			contact.Normal = vector.Vec2[T]{X: -resolution.X / contact.Penetration, Y: -resolution.Y / contact.Penetration}
-		}
-		contact.Point = polygonContactPoint2(firstPolygon, secondPolygon, contact.Normal)
-		hit = true
-		return
-	}
 	if firstCircleOK && secondPolygonOK {
 		contact.Point, contact.Normal, contact.Penetration, hit = collideCirclePolygon2(firstCircle, secondPolygon)
 		return
@@ -967,19 +945,25 @@ func resolvePosition2[T constraints.Float](contact *Contact2[T], config WorldCon
 	}
 	var (
 		first, second *Body2[T]      = contact.First, contact.Second
-		rA            vector.Vec2[T] = vector.Vec2[T]{X: contact.Point.X - first.Position.X, Y: contact.Point.Y - first.Position.Y}
-		rB            vector.Vec2[T] = vector.Vec2[T]{X: contact.Point.X - second.Position.X, Y: contact.Point.Y - second.Position.Y}
-		rACrossNormal T              = rA.X*contact.Normal.Y - rA.Y*contact.Normal.X
-		rBCrossNormal T              = rB.X*contact.Normal.Y - rB.Y*contact.Normal.X
-		denominator   T              = first.inverseMass + second.inverseMass + rACrossNormal*rACrossNormal*first.inverseInertia + rBCrossNormal*rBCrossNormal*second.inverseInertia
+		rA            vector.Vec2[T] = bodyAnchorOffset2(first, contact.firstAnchor)
+		rB            vector.Vec2[T] = bodyAnchorOffset2(second, contact.secondAnchor)
+		separation    vector.Vec2[T] = second.Position
+		depth         T
+	)
+	// Recompute the remaining overlap after earlier contacts and constraints moved the bodies.
+	separation.Sub(&first.Position).Add(&rB).Sub(&rA)
+	if depth = contact.Penetration - separation.Dot(&contact.Normal) - config.PenetrationSlop; depth <= 0 {
+		return
+	}
+	var (
+		rACrossNormal T = rA.X*contact.Normal.Y - rA.Y*contact.Normal.X
+		rBCrossNormal T = rB.X*contact.Normal.Y - rB.Y*contact.Normal.X
+		denominator   T = first.inverseMass + second.inverseMass + rACrossNormal*rACrossNormal*first.inverseInertia + rBCrossNormal*rBCrossNormal*second.inverseInertia
 	)
 	if denominator == 0 {
 		return
 	}
-	var magnitude T = max(contact.Penetration-config.PenetrationSlop, 0) * config.PositionCorrection / T(config.PositionIterations) / denominator
-	if contact.manifoldCount > 1 {
-		magnitude /= T(contact.manifoldCount)
-	}
+	var magnitude T = depth * config.PositionCorrection / denominator
 	if first.Type == DynamicBody {
 		first.Position.X -= contact.Normal.X * magnitude * first.inverseMass
 		first.Position.Y -= contact.Normal.Y * magnitude * first.inverseMass

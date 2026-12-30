@@ -245,12 +245,15 @@ func (c *DistanceConstraint2[T]) solve(dt T) {
 	c.LastForce = T(math.Abs(float64(c.lambda / (dt * dt))))
 	if c.BreakForce > 0 && c.LastForce > c.BreakForce {
 		c.Broken = true
+	} else if c.Compliance > 0 {
+		// Apply each spring correction before damping so linked bodies share the impulse.
+		applyContactImpulse2(c.First, c.Second, rA, rB, vector.Vec2[T]{X: normalX * deltaLambda / dt, Y: normalY * deltaLambda / dt})
 	}
 }
 
-// damp reduces relative velocity along a 2D constraint axis.
-func (c *DistanceConstraint2[T]) damp() {
-	if c.Broken || c.Damping == 0 {
+// solveVelocity updates the relative velocity along a 2D constraint axis.
+func (c *DistanceConstraint2[T]) solveVelocity(damping T) {
+	if c.Broken || c.First.Disabled || c.Second.Disabled {
 		return
 	}
 	var (
@@ -271,13 +274,8 @@ func (c *DistanceConstraint2[T]) damp() {
 		return
 	}
 	var relative T = (c.Second.Velocity.X-c.Second.AngularVelocity*rB.Y-c.First.Velocity.X+c.First.AngularVelocity*rA.Y)*normalX + (c.Second.Velocity.Y+c.Second.AngularVelocity*rB.X-c.First.Velocity.Y-c.First.AngularVelocity*rA.X)*normalY
-	var impulse T = -relative * c.Damping / inverseMass
-	c.First.Velocity.X -= normalX * impulse * c.First.inverseMass
-	c.First.Velocity.Y -= normalY * impulse * c.First.inverseMass
-	c.Second.Velocity.X += normalX * impulse * c.Second.inverseMass
-	c.Second.Velocity.Y += normalY * impulse * c.Second.inverseMass
-	c.First.AngularVelocity -= angularFirst * impulse * c.First.inverseInertia
-	c.Second.AngularVelocity += angularSecond * impulse * c.Second.inverseInertia
+	var impulse T = -relative * damping / inverseMass
+	applyContactImpulse2(c.First, c.Second, rA, rB, vector.Vec2[T]{X: normalX * impulse, Y: normalY * impulse})
 }
 
 // solve applies one XPBD iteration to a 3D distance constraint.
@@ -324,12 +322,15 @@ func (c *DistanceConstraint3[T]) solve(dt T) {
 	c.LastForce = T(math.Abs(float64(c.lambda / (dt * dt))))
 	if c.BreakForce > 0 && c.LastForce > c.BreakForce {
 		c.Broken = true
+	} else if c.Compliance > 0 {
+		// Apply each spring correction before damping so linked bodies share the impulse.
+		applyContactImpulse3(c.First, c.Second, rA, rB, *normal.Mul(deltaLambda / dt))
 	}
 }
 
-// damp reduces relative velocity along a 3D constraint axis.
-func (c *DistanceConstraint3[T]) damp() {
-	if c.Broken || c.Damping == 0 {
+// solveVelocity updates the relative velocity along a 3D constraint axis.
+func (c *DistanceConstraint3[T]) solveVelocity(damping T) {
+	if c.Broken || c.First.Disabled || c.Second.Disabled {
 		return
 	}
 	var (
@@ -353,17 +354,7 @@ func (c *DistanceConstraint3[T]) damp() {
 	if inverseMass == 0 {
 		return
 	}
-	var impulse T = -relative.Dot(&delta) * c.Damping / inverseMass
-	c.First.Velocity.X -= delta.X * impulse * c.First.inverseMass
-	c.First.Velocity.Y -= delta.Y * impulse * c.First.inverseMass
-	c.First.Velocity.Z -= delta.Z * impulse * c.First.inverseMass
-	c.Second.Velocity.X += delta.X * impulse * c.Second.inverseMass
-	c.Second.Velocity.Y += delta.Y * impulse * c.Second.inverseMass
-	c.Second.Velocity.Z += delta.Z * impulse * c.Second.inverseMass
-	responseFirst.Mul(-impulse)
-	responseSecond.Mul(impulse)
-	c.First.AngularVelocity.Add(&responseFirst)
-	c.Second.AngularVelocity.Add(&responseSecond)
+	applyContactImpulse3(c.First, c.Second, rA, rB, *delta.Mul(-relative.Dot(&delta) * damping / inverseMass))
 }
 
 // bodyAnchorOffset2 rotates a local 2D anchor into world space.

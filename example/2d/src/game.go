@@ -15,9 +15,10 @@ var objectColors []string = []string{"#E85D5D", "#F4B942", "#55C1FF", "#8DD35F",
 // NewGame creates the mixed-shape physics playground.
 func NewGame(sim *Simulation) (g *Game) {
 	var config physics.WorldConfig[float64] = physics.DefaultWorldConfig[float64]()
-	config.GravityY, config.EnableCCD, config.CCDMotionThreshold = 700, true, 8
-	config.PositionCorrection, config.PositionIterations, config.CCDMaxSubsteps = .8, 6, 64
-	config.PenetrationSlop, config.SleepLinearThreshold, config.SleepAngularThreshold = .1, 1, .02
+	config.GravityY, config.MaxStepDelta, config.CCDMotionThreshold = 700, 1.0/120.0, 8
+	config.PositionCorrection, config.PositionIterations, config.VelocityIterations = .5, 8, 14
+	config.RestitutionThreshold = 30
+	config.PenetrationSlop, config.SleepLinearThreshold, config.SleepAngularThreshold = .1, 2, .1
 	g = &Game{World: physics.NewWorld2(config), Objects: gamelib.NewCollection[*Object](), Simulation: sim, Width: 800, Height: 500, SpawnRequests: make(chan vector.Vec2[float64], 128)}
 	g.addWalls()
 	g.addShelf()
@@ -113,48 +114,47 @@ func (g *Game) addRandomObject(position vector.Vec2[float64]) (object *Object, e
 	if radius > 0 {
 		shape = physics.NewCircle2(radius)
 	} else {
-		shape = physics.NewPolygon2(points, 1)
+		var polygon *physics.Polygon2[float64] = physics.NewPolygon2(points, 1)
+		// Draw the centered vertices used by the collider.
+		for i, vertex := range polygon.Polygon.Reference {
+			points[i] = *vertex
+		}
+		shape = polygon
 	}
 	var bound float64 = radius
 	for _, point := range points {
 		bound = max(bound, point.Length())
 	}
-	position = g.clearSpawnPosition(position, bound)
+	var available bool
+	if position, available = g.clearSpawnPosition(position, bound); !available {
+		return
+	}
 	var body *physics.Body2[float64]
 	body, err = g.World.AddBody(physics.Body2Config[float64]{Type: physics.DynamicBody, Shape: shape, Position: position, Rotation: rand.Float64() * gmath.TAU, AngularVelocity: gmath.RandomRange[float64](-1, 1), LinearDamping: .65, AngularDamping: .9, Continuous: true, Material: physics.Material[float64]{Density: .01, Restitution: .06, StaticFriction: .75, DynamicFriction: .55}})
 	if err != nil {
 		return
 	}
-	object = &Object{ID: uint64(body.ID), Body: body, Radius: radius, Bound: bound, Points: points, Color: objectColors[rand.Intn(len(objectColors))]}
+	object = &Object{ID: uint64(body.ID), Body: body, Radius: radius, Points: points, Color: objectColors[rand.Intn(len(objectColors))]}
 	g.Objects.Add(object)
 	return
 }
 
 // clearSpawnPosition finds nearby free space instead of creating deep overlaps.
-func (g *Game) clearSpawnPosition(requested vector.Vec2[float64], bound float64) (position vector.Vec2[float64]) {
+func (g *Game) clearSpawnPosition(requested vector.Vec2[float64], bound float64) (position vector.Vec2[float64], available bool) {
+	var candidates []*physics.Body2[float64]
 	position = requested
-	for attempt := range 32 {
-		var available bool = true
-		for _, object := range g.Objects.Items {
-			if object.Body.Type == physics.DynamicBody && position.Dist(&object.Body.Position) < bound+object.Bound+3 {
-				available = false
-				break
-			}
-		}
-		if available {
-			for _, object := range g.Objects.ToAppend {
-				if object.Body.Type == physics.DynamicBody && position.Dist(&object.Body.Position) < bound+object.Bound+3 {
-					available = false
-					break
-				}
-			}
-		}
-		if available {
+	for attempt := range 64 {
+		if candidates = g.World.BodiesInRadiusInto(candidates[:0], position, bound+1); len(candidates) == 0 {
+			available = true
 			return
 		}
-		var angle float64 = float64(attempt) * 2.399963229728653
-		var distance float64 = float64(attempt/6+1) * (bound*2 + 6)
-		position = vector.Vec2[float64]{X: gmath.Clamp(requested.X+math.Cos(angle)*distance, -g.Width/2+bound, g.Width/2-bound), Y: gmath.Clamp(requested.Y+math.Sin(angle)*distance, -g.Height/2+bound, g.Height/2-bound)}
+		var (
+			angle    float64 = float64(attempt) * 2.399963229728653
+			distance float64 = math.Sqrt(float64(attempt+1)) * (bound*2 + 6)
+		)
+		position = vector.Vec2[float64]{X: requested.X + math.Cos(angle)*distance, Y: requested.Y + math.Sin(angle)*distance}
+		position.X = gmath.Clamp(position.X, -g.Width/2+bound+2, g.Width/2-bound-2)
+		position.Y = gmath.Clamp(position.Y, -g.Height/2+bound+2, g.Height/2-bound-2)
 	}
 	return
 }
@@ -183,7 +183,7 @@ func (g *Game) addShelf() {
 	if err != nil {
 		panic(err)
 	}
-	g.Objects.Add(&Object{ID: uint64(body.ID), Body: body, Bound: 136, Points: rectanglePoints(270, 18), Color: "#707782"})
+	g.Objects.Add(&Object{ID: uint64(body.ID), Body: body, Points: rectanglePoints(270, 18), Color: "#707782"})
 }
 
 func (g *Game) addRope() {
@@ -205,7 +205,7 @@ func (g *Game) addRope() {
 	}
 	for _, body := range g.Rope.Bodies {
 		var radius float64 = body.Shape.(*physics.Circle2[float64]).Radius
-		g.Objects.Add(&Object{ID: uint64(body.ID), Body: body, Radius: radius, Bound: radius, Color: "#E6D690"})
+		g.Objects.Add(&Object{ID: uint64(body.ID), Body: body, Radius: radius, Color: "#E6D690"})
 	}
 }
 

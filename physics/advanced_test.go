@@ -105,8 +105,13 @@ func TestDensePileSettles(t *testing.T) {
 	for range 3600 {
 		world.Step(1.0 / 120.0)
 	}
-	for _, body := range bodies {
+	for i, body := range bodies {
 		assert.True(t, body.Sleeping)
+		// Each box contains a radius-10 disk and the floor starts at y=95.
+		assert.LessOrEqual(t, body.Position.Y, 85.2)
+		for _, other := range bodies[:i] {
+			assert.GreaterOrEqual(t, body.Position.Dist(&other.Position), 19.8)
+		}
 	}
 }
 
@@ -232,4 +237,87 @@ func TestSpinningPolygonDoesNotTunnelThroughFloor(t *testing.T) {
 	}
 	assert.True(t, sawContact)
 	assert.Less(t, body.Position.Y, 11.0)
+}
+
+func TestBoxStacksHoldHeightWithoutSleeping(t *testing.T) {
+	var (
+		config physics.WorldConfig[float64] = physics.DefaultWorldConfig[float64]()
+		cube   *poly.Polyhedron[float64]    = testCubePolyhedron()
+		top2   *physics.Body2[float64]
+		top3   *physics.Body3[float64]
+		err    error
+	)
+	config.GravityY, config.EnableSleeping = -10, false
+	var (
+		world2 *physics.World2[float64] = physics.NewWorld2(config)
+		world3 *physics.World3[float64] = physics.NewWorld3(config)
+	)
+	for level := range 4 {
+		var (
+			width  float64          = 1
+			kind   physics.BodyType = physics.DynamicBody
+			height float64          = float64(2*level - 1)
+		)
+		if level == 0 {
+			width, kind = 10, physics.StaticBody
+		}
+		top2, err = world2.AddBody(physics.Body2Config[float64]{Type: kind, Position: vector.Vec2[float64]{Y: height}, Shape: physics.NewPolygon2([]vector.Vec2[float64]{{X: -width, Y: -1}, {X: width, Y: -1}, {X: width, Y: 1}, {X: -width, Y: 1}}, 1)})
+		require.NoError(t, err)
+		top3, err = world3.AddBody(physics.Body3Config[float64]{Type: kind, Position: vector.Vec3[float64]{Y: height}, Shape: physics.NewPolyhedron3(cube, vector.Vec3[float64]{X: width, Y: 1, Z: width})})
+		require.NoError(t, err)
+	}
+	for range 300 {
+		world2.Step(1.0 / 60)
+		world3.Step(1.0 / 60)
+	}
+	assert.InDelta(t, 5, top2.Position.Y, .06)
+	assert.InDelta(t, 5, top3.Position.Y, .06)
+	assert.InDelta(t, 0, top2.Position.X, .05)
+	assert.InDelta(t, 0, top3.Position.X, .05)
+	assert.InDelta(t, 0, top3.Position.Z, .05)
+}
+
+func TestHangingRopeSupportsItsLoad(t *testing.T) {
+	var (
+		config    physics.WorldConfig[float64] = physics.DefaultWorldConfig[float64]()
+		world     *physics.World2[float64]
+		pin, load *physics.Body2[float64]
+		err       error
+	)
+	config.GravityY, config.EnableSleeping = 10, false
+	world = physics.NewWorld2(config)
+	pin, err = world.AddBody(physics.Body2Config[float64]{Type: physics.StaticBody, Shape: physics.NewCircle2(.1)})
+	require.NoError(t, err)
+	load, err = world.AddBody(physics.Body2Config[float64]{Type: physics.DynamicBody, Shape: physics.NewCircle2(.1), Mass: 2, Position: vector.Vec2[float64]{Y: 4}})
+	require.NoError(t, err)
+	_, err = world.AddRope(pin.ID, load.ID, physics.RopeConfig[float64]{Segments: 4, Radius: .1, Mass: 1, Compliance: .00001, Damping: .25})
+	require.NoError(t, err)
+	for range 300 {
+		world.Step(1. / 120)
+	}
+	assert.InDelta(t, 4, load.Position.Y, .01)
+	assert.InDelta(t, 0, load.Velocity.Y, .02)
+}
+
+func TestSharedFloorLetsBodiesSleepIndependently(t *testing.T) {
+	var (
+		config           physics.WorldConfig[float64] = physics.DefaultWorldConfig[float64]()
+		world            *physics.World3[float64]
+		resting, rolling *physics.Body3[float64]
+		err              error
+	)
+	config.GravityY, config.ParallelWorkers, config.MinimumParallelIslandBodies = -10, 2, 1
+	world = physics.NewWorld3(config)
+	_, err = world.AddBody(physics.Body3Config[float64]{Type: physics.StaticBody, Shape: physics.NewPolyhedron3(testCubePolyhedron(), vector.Vec3[float64]{X: 10, Y: 1, Z: 10})})
+	require.NoError(t, err)
+	resting, err = world.AddBody(physics.Body3Config[float64]{Type: physics.DynamicBody, Shape: physics.NewSphere3(1.), Position: vector.Vec3[float64]{Y: 2}})
+	require.NoError(t, err)
+	rolling, err = world.AddBody(physics.Body3Config[float64]{Type: physics.DynamicBody, Shape: physics.NewSphere3(1.), Position: vector.Vec3[float64]{X: 4, Y: 2}, Velocity: vector.Vec3[float64]{X: 1}})
+	require.NoError(t, err)
+	for range 60 {
+		world.Step(1. / 60)
+	}
+	assert.True(t, resting.Sleeping)
+	assert.False(t, rolling.Sleeping)
+	assert.Greater(t, rolling.Position.X, 4.5)
 }

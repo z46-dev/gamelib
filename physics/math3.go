@@ -28,7 +28,7 @@ func QuaternionFromEuler[T constraints.Float](rotation vector.Vec3[T]) (quaterni
 		cy, sy              float64 = math.Cos(halfY), math.Sin(halfY)
 		cz, sz              float64 = math.Cos(halfZ), math.Sin(halfZ)
 	)
-	quaternion = Quaternion[T]{X: T(sx*cy*cz + cx*sy*sz), Y: T(cx*sy*cz - sx*cy*sz), Z: T(cx*cy*sz + sx*sy*cz), W: T(cx*cy*cz - sx*sy*sz)}
+	quaternion = Quaternion[T]{X: T(sx*cy*cz - cx*sy*sz), Y: T(cx*sy*cz + sx*cy*sz), Z: T(cx*cy*sz - sx*sy*cz), W: T(cx*cy*cz + sx*sy*sz)}
 	quaternion.Normalize()
 	return
 }
@@ -124,10 +124,16 @@ func (q *Quaternion[T]) ApplyRotationVector(rotation vector.Vec3[T]) {
 func (q Quaternion[T]) Euler() (rotation vector.Vec3[T]) {
 	var (
 		x, y, z, w float64 = float64(q.X), float64(q.Y), float64(q.Z), float64(q.W)
-		sinX, cosX float64 = 2 * (w*x - y*z), 1 - 2*(x*x+y*y)
-		sinY       float64 = 2 * (w*y + z*x)
-		sinZ, cosZ float64 = 2 * (w*z - x*y), 1 - 2*(y*y+z*z)
+		sinX, cosX float64 = 2 * (w*x + y*z), 1 - 2*(x*x+y*y)
+		sinY       float64 = 2 * (w*y - z*x)
+		sinZ, cosZ float64 = 2 * (w*z + x*y), 1 - 2*(y*y+z*z)
 	)
+	// At a vertical pitch only the combined twist around Z is observable.
+	if math.Hypot(sinX, cosX) < 1e-7 {
+		rotation.Y = T(math.Copysign(math.Pi/2, sinY))
+		rotation.Z = T(2 * math.Atan2(z, w))
+		return
+	}
 	rotation.X = T(math.Atan2(sinX, cosX))
 	rotation.Y = T(math.Asin(max(-1, min(1, sinY))))
 	rotation.Z = T(math.Atan2(sinZ, cosZ))

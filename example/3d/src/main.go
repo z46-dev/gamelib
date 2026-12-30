@@ -5,7 +5,7 @@ package main
 import (
 	"fmt"
 
-	"github.com/z46-dev/gamelib"
+	"github.com/z46-dev/gamelib/example/internal/frame"
 	"github.com/z46-dev/wasmdraw"
 	"github.com/z46-dev/wasmdraw/webgl2"
 )
@@ -32,7 +32,7 @@ func main() {
 		panic(err)
 	}
 
-	context.OnFrame = renderer.Draw
+	context.OnFrame = frame.WithPhysics(game.Update, renderer.Draw)
 	fmt.Println("Starting 3D physics example with WebGL2...")
-	gamelib.New(game, 60).Start()
+	select {}
 }

@@ -46,7 +46,7 @@ const (
 func NewGame() (game *Game) {
 	var config physics.WorldConfig[float64] = physics.DefaultWorldConfig[float64]()
 	config.GravityY, config.PositionCorrection, config.VelocityIterations, config.PositionIterations = -18, .75, 16, 7
-	config.MaxStepDelta, config.CCDMotionThreshold, config.CCDMaxSubsteps = 1.0/120.0, .05, 128
+	config.CCDMotionThreshold = .2
 	game = &Game{World: physics.NewWorld3(config)}
 	game.addWalls()
 	game.addObjects(42)

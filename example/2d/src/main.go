@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"syscall/js"
 
-	"github.com/z46-dev/gamelib"
+	"github.com/z46-dev/gamelib/example/internal/frame"
 	"github.com/z46-dev/gamelib/vector"
 	"github.com/z46-dev/wasmdraw"
 	"github.com/z46-dev/wasmdraw/ctx2d"
@@ -15,7 +15,6 @@ import (
 var (
 	canvas *wasmdraw.CanvasElement
 	ctx    *ctx2d.Context
-	gw     *gamelib.GameWrapper
 	sim    *Simulation
 )
 
@@ -35,7 +34,6 @@ func main() {
 
 	sim = NewSimulation()
 	game = NewGame(sim)
-	gw = gamelib.New(game, 60.0)
 	var (
 		lastPointerX, lastPointerY float64
 		hasLastPointer             bool
@@ -59,11 +57,10 @@ func main() {
 		}
 		return
 	})
-	ctx.OnFrame = func(dt, width, height float64) {
+	ctx.OnFrame = frame.WithPhysics(game.Update, func(dt, width, height float64) {
 		sim.Draw(ctx, dt, width, height)
-	}
+	})
 
 	fmt.Println("Starting game loop...")
-	gw.Start()
-	gw.Wait()
+	select {}
 }

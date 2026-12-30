@@ -192,6 +192,18 @@ func TestQuaternionRotationAndBodyOrientation(t *testing.T) {
 	assert.InDelta(t, 1, body.Orientation.X*body.Orientation.X+body.Orientation.Y*body.Orientation.Y+body.Orientation.Z*body.Orientation.Z+body.Orientation.W*body.Orientation.W, physicsEpsilon)
 }
 
+func TestColliderFollowsBodyRotation(t *testing.T) {
+	var shape *physics.Polyhedron3[float64] = physics.NewPolyhedron3(testCubePolyhedron(), vector.Vec3[float64]{})
+	for _, pitch := range []float64{.6, math.Pi / 2, -math.Pi / 2} {
+		var orientation physics.Quaternion[float64] = physics.QuaternionFromEuler(vector.Vec3[float64]{X: .4, Y: pitch, Z: -.8})
+		shape.Transform(vector.Vec3[float64]{}, orientation)
+		for index, local := range shape.Polyhedron.Reference {
+			var rotated vector.Vec3[float64] = orientation.Rotate(local)
+			assert.Less(t, rotated.Sub(&shape.Polyhedron.Points[index]).Length(), physicsEpsilon)
+		}
+	}
+}
+
 func TestBodiesSleepAndWake(t *testing.T) {
 	var (
 		config physics.WorldConfig[float64] = physics.DefaultWorldConfig[float64]()

@@ -256,6 +256,12 @@ func buildConvexParts[T constraints.Float](points []*vector.Vec2[T]) (parts []*P
 	return parts
 }
 
+// IsConvex reports whether the polygon needs no convex decomposition.
+func (p *Polygon[T]) IsConvex() (convex bool) {
+	convex = len(p.parts) == 0
+	return
+}
+
 // PointIsInside reports whether a point lies inside the polygon using an even-odd crossing test.
 func (p *Polygon[T]) PointIsInside(point *vector.Vec2[T]) (inside bool) {
 	var x1, y1 T = p.Points[p.numPoints-1].X, p.Points[p.numPoints-1].Y

@@ -61,12 +61,12 @@ type (
 		Point, Normal vector.Vec3[T]
 		Penetration   T
 
-		pair            contactPair
-		normalImpulse   T
-		tangentImpulse  vector.Vec3[T]
-		restitutionBias T
-		manifoldCount   int
-		feature         uint32
+		pair                      contactPair
+		normalImpulse             T
+		tangentImpulse            vector.Vec3[T]
+		restitutionBias           T
+		firstAnchor, secondAnchor vector.Vec3[T]
+		feature                   int
 	}
 
 	// World3 owns and advances a collection of three-dimensional rigid bodies.
@@ -149,6 +149,8 @@ func (w *World3[T]) AddBody(config Body3Config[T]) (body *Body3[T], err error) {
 	}
 	if body.Orientation == (Quaternion[T]{}) {
 		body.Orientation = QuaternionFromEuler(config.Rotation)
+	} else {
+		body.Orientation.Normalize()
 	}
 	body.recalculateMass(config.Mass)
 	body.syncShape()
@@ -554,17 +556,18 @@ func (w *World3[T]) buildContacts() {
 			var contacts []Contact3[T] = collideBodyManifold3(bodyA, bodyB)
 			for contactIndex := range contacts {
 				var contact Contact3[T] = contacts[contactIndex]
-				if second.Sleeping {
+				if second.Sleeping && !first.Sensor && !second.Sensor {
 					second.Wake()
 				}
-				contact.manifoldCount = len(contacts)
-				var firstAnchor, secondAnchor vector.Vec3[T] = contactLocalAnchor3(contact.First, contact.Point), contactLocalAnchor3(contact.Second, contact.Point)
-				contact.pair = contactPair{first: bodyA.ID, second: bodyB.ID, feature: contactFeature3(contact.feature, firstAnchor, secondAnchor)}
+				contact.firstAnchor, contact.secondAnchor = contactLocalAnchor3(contact.First, contact.Point), contactLocalAnchor3(contact.Second, contact.Point)
+				contact.pair = contactPair{first: bodyA.ID, second: bodyB.ID, feature: contact.feature}
 				var persistent bool
 				if cached, found := w.contactCache[contact.pair]; found && cached.normal.Dot(&contact.Normal) > 0.9 {
 					persistent = true
-					if w.Config.EnableWarmStarting && anchorsMatch3(cached, firstAnchor, secondAnchor) {
+					if w.Config.EnableWarmStarting && anchorsMatch3(cached, contact.firstAnchor, contact.secondAnchor) {
 						contact.normalImpulse, contact.tangentImpulse = cached.normalImpulse, cached.tangentImpulse
+						// A changing surface normal must not turn cached friction into lift.
+						contact.tangentImpulse.Sub(contact.Normal.Mulled(contact.Normal.Dot(&cached.tangentImpulse)))
 					}
 				}
 				if !persistent {
@@ -604,7 +607,7 @@ func collideBodyManifold3[T constraints.Float](first, second *Body3[T]) (contact
 		}
 		var manifold poly.PolyhedronManifold[T] = poly.GetPolyhedronContactManifold(firstPolyhedron.Polyhedron, secondPolyhedron.Polyhedron)
 		for index, manifoldContact := range manifold.Contacts {
-			contacts = append(contacts, Contact3[T]{First: first, Second: second, Point: manifoldContact.Point, Normal: manifoldContact.Normal, Penetration: manifoldContact.Penetration, feature: uint32(index)})
+			contacts = append(contacts, Contact3[T]{First: first, Second: second, Point: manifoldContact.Point, Normal: manifoldContact.Normal, Penetration: manifoldContact.Penetration, feature: index})
 		}
 		return
 	}
@@ -647,35 +650,111 @@ func collideConvexPolyhedra3[T constraints.Float](firstBody, secondBody *Body3[T
 		for _, secondEdge := range secondEdges {
 			var axis vector.Vec3[T] = secondEdge[1]
 			axis.Sub(&secondEdge[0])
-			firstAxis := firstDirection
+			var firstAxis vector.Vec3[T] = firstDirection
 			firstAxis.Cross(&axis)
 			if firstAxis.SquaredLength() <= 1e-12 {
 				continue
 			}
-			firstAxis.Normalize()
 			if !satAxis3(first, second, firstAxis, firstCenter, secondCenter, &normal, &penetration) {
 				return []Contact3[T]{}
 			}
 		}
 	}
+	// Positive features identify vertices, negative features identify edge pairs.
+	var (
+		_, firstMax  T = first.ProjectOnto(&normal)
+		secondMin, _ T = second.ProjectOnto(&normal)
+	)
+	contacts = make([]Contact3[T], 0, 4)
 	for index, point := range first.Points {
 		if pointInsideConvex3(point, second) {
-			contacts = append(contacts, Contact3[T]{First: firstBody, Second: secondBody, Point: point, Normal: normal, Penetration: penetration, feature: uint32(index + 1)})
+			contacts = append(contacts, Contact3[T]{First: firstBody, Second: secondBody, Point: point, Normal: normal, Penetration: max(0, point.Dot(&normal)-secondMin), feature: index + 1})
 		}
 	}
 	for index, point := range second.Points {
 		if pointInsideConvex3(point, first) {
-			contacts = append(contacts, Contact3[T]{First: firstBody, Second: secondBody, Point: point, Normal: normal, Penetration: penetration, feature: uint32(index+1) | 0x80000000})
+			contacts = append(contacts, Contact3[T]{First: firstBody, Second: secondBody, Point: point, Normal: normal, Penetration: max(0, firstMax-point.Dot(&normal)), feature: len(first.Points) + index + 1})
+		}
+	}
+	// Crossing edges can support a face even when none of its corners are inside.
+	for i, a := range firstEdges {
+		if max(a[0].Dot(&normal), a[1].Dot(&normal)) < secondMin {
+			continue
+		}
+		for j, b := range secondEdges {
+			if min(b[0].Dot(&normal), b[1].Dot(&normal)) > firstMax {
+				continue
+			}
+			var (
+				point vector.Vec3[T]
+				depth T
+			)
+			if point, depth = edgeContact3(a, b, normal); depth <= 0 {
+				continue
+			}
+			contacts = append(contacts, Contact3[T]{First: firstBody, Second: secondBody, Point: point, Normal: normal, Penetration: depth, feature: -(i*len(secondEdges) + j + 1)})
 		}
 	}
 	if len(contacts) == 0 {
 		var firstSupport, secondSupport vector.Vec3[T] = supportPoint3(first.Points, normal, true), supportPoint3(second.Points, normal, false)
-		contacts = append(contacts, Contact3[T]{First: firstBody, Second: secondBody, Point: vector.Vec3[T]{X: (firstSupport.X + secondSupport.X) / 2, Y: (firstSupport.Y + secondSupport.Y) / 2, Z: (firstSupport.Z + secondSupport.Z) / 2}, Normal: normal, Penetration: penetration, feature: 0xffffffff})
+		contacts = append(contacts, Contact3[T]{First: firstBody, Second: secondBody, Point: vector.Vec3[T]{X: (firstSupport.X + secondSupport.X) / 2, Y: (firstSupport.Y + secondSupport.Y) / 2, Z: (firstSupport.Z + secondSupport.Z) / 2}, Normal: normal, Penetration: penetration})
 	}
-	if len(contacts) > 4 {
-		contacts = contacts[:4]
-	}
+	contacts = spreadContacts3(contacts, normal)
 	return
+}
+
+// edgeContact3 intersects two edges projected onto the contact plane.
+func edgeContact3[T constraints.Float](a, b [2]vector.Vec3[T], normal vector.Vec3[T]) (point vector.Vec3[T], depth T) {
+	var (
+		u     vector.Vec3[T] = *a[1].Subbed(&a[0])
+		v     vector.Vec3[T] = *b[1].Subbed(&b[0])
+		delta vector.Vec3[T] = *b[0].Subbed(&a[0])
+		det   T              = u.Crossed(&v).Dot(&normal)
+		t, r  T
+	)
+	if math.Abs(float64(det)) <= 1e-9 {
+		return
+	}
+	t, r = delta.Crossed(&v).Dot(&normal)/det, delta.Crossed(&u).Dot(&normal)/det
+	if t < 0 || t > 1 || r < 0 || r > 1 {
+		return
+	}
+	u.Mul(t).Add(&a[0])
+	v.Mul(r).Add(&b[0])
+
+	if depth = u.Dot(&normal) - v.Dot(&normal); depth <= 0 {
+		return
+	}
+	point = *u.Add(&v).Mul(.5)
+	return
+}
+
+// spreadContacts3 keeps the deepest point and up to three widely spaced supports.
+func spreadContacts3[T constraints.Float](contacts []Contact3[T], normal vector.Vec3[T]) (selected []Contact3[T]) {
+	for i := 0; i < min(4, len(contacts)); i++ {
+		var (
+			best  int = i
+			score T   = -1
+		)
+		for j := i; j < len(contacts); j++ {
+			var distance T = contacts[j].Penetration
+			if i > 0 {
+				distance = T(math.Inf(1))
+				for k := range i {
+					var offset vector.Vec3[T] = *contacts[j].Point.Subbed(&contacts[k].Point)
+					distance = min(distance, offset.Cross(&normal).SquaredLength())
+				}
+			}
+			if distance > score {
+				best, score = j, distance
+			}
+		}
+		if i > 0 && score <= 1e-10 {
+			return contacts[:i]
+		}
+		contacts[i], contacts[best] = contacts[best], contacts[i]
+	}
+	return contacts[:min(4, len(contacts))]
 }
 
 func satAxis3[T constraints.Float](first, second *poly.Polyhedron[T], axis, firstCenter, secondCenter vector.Vec3[T], normal *vector.Vec3[T], penetration *T) (overlaps bool) {
@@ -748,26 +827,27 @@ func pointInsideConvex3[T constraints.Float](point vector.Vec3[T], shape *poly.P
 }
 
 func polyhedronEdges3[T constraints.Float](shape *poly.Polyhedron[T]) (edges [][2]vector.Vec3[T]) {
-	var uses map[[2]int][]int = make(map[[2]int][]int, len(shape.Triangles)*3/2)
+	var uses map[[2]int]int = make(map[[2]int]int, len(shape.Triangles)*3/2)
 	for triangleIndex, triangle := range shape.Triangles {
 		for _, edge := range [][2]int{{triangle.A, triangle.B}, {triangle.B, triangle.C}, {triangle.C, triangle.A}} {
 			if edge[0] > edge[1] {
 				edge[0], edge[1] = edge[1], edge[0]
 			}
-			uses[edge] = append(uses[edge], triangleIndex)
-		}
-	}
-	for edge, triangles := range uses {
-		if len(triangles) == 2 {
-			var firstNormal, secondNormal vector.Vec3[T]
-			var firstOK, secondOK bool
-			firstNormal, firstOK = shape.FaceNormal(triangles[0])
-			secondNormal, secondOK = shape.FaceNormal(triangles[1])
-			if firstOK && secondOK && math.Abs(float64(firstNormal.Dot(&secondNormal))) >= 1-1e-7 {
+			var (
+				previous                  int
+				found                     bool
+				firstNormal, secondNormal vector.Vec3[T]
+			)
+			if previous, found = uses[edge]; !found {
+				uses[edge] = triangleIndex
 				continue
 			}
+			firstNormal, _ = shape.FaceNormal(previous)
+			secondNormal, _ = shape.FaceNormal(triangleIndex)
+			if math.Abs(float64(firstNormal.Dot(&secondNormal))) < 1-1e-7 {
+				edges = append(edges, [2]vector.Vec3[T]{shape.Points[edge[0]], shape.Points[edge[1]]})
+			}
 		}
-		edges = append(edges, [2]vector.Vec3[T]{shape.Points[edge[0]], shape.Points[edge[1]]})
 	}
 	return
 }
@@ -789,8 +869,8 @@ func supportPoint3[T constraints.Float](points []vector.Vec3[T], axis vector.Vec
 // storeContactCache retains solved impulses and removes contacts absent this step.
 func (w *World3[T]) storeContactCache() {
 	for i := range w.Contacts {
-		var firstAnchor, secondAnchor vector.Vec3[T] = contactLocalAnchor3(w.Contacts[i].First, w.Contacts[i].Point), contactLocalAnchor3(w.Contacts[i].Second, w.Contacts[i].Point)
-		w.contactCache[w.Contacts[i].pair] = cachedContact3[T]{normalImpulse: w.Contacts[i].normalImpulse, tangentImpulse: w.Contacts[i].tangentImpulse, normal: w.Contacts[i].Normal, firstAnchor: firstAnchor, secondAnchor: secondAnchor, generation: w.generation}
+		var contact *Contact3[T] = &w.Contacts[i]
+		w.contactCache[contact.pair] = cachedContact3[T]{normalImpulse: contact.normalImpulse, tangentImpulse: contact.tangentImpulse, normal: contact.Normal, firstAnchor: contact.firstAnchor, secondAnchor: contact.secondAnchor, generation: w.generation}
 	}
 	for pair, cached := range w.contactCache {
 		if cached.generation != w.generation {
@@ -825,19 +905,6 @@ func contactRestitutionBias3[T constraints.Float](contact *Contact3[T], threshol
 	var velocity T = relative.Dot(&contact.Normal)
 	if velocity < -threshold {
 		bias = -min(contact.First.Material.Restitution, contact.Second.Material.Restitution) * velocity
-	}
-	return
-}
-
-func contactFeature3[T constraints.Float](source uint32, first, second vector.Vec3[T]) (feature uint32) {
-	if source != 0 {
-		feature = source
-		return
-	}
-	feature = 2166136261 ^ source
-	for _, value := range []T{first.X, first.Y, first.Z, second.X, second.Y, second.Z} {
-		feature ^= uint32(int32(math.Round(float64(value) * 1000))) // #nosec G115 -- signed coordinate bits are intentionally folded into the FNV-style hash.
-		feature *= 16777619
 	}
 	return
 }
@@ -957,10 +1024,12 @@ func resolveVelocity3[T constraints.Float](contact *Contact3[T]) {
 		Y: relative.Y - contact.Normal.Y*normalVelocity,
 		Z: relative.Z - contact.Normal.Z*normalVelocity,
 	}
-	if tangent.SquaredLength() == 0 {
+	if tangent.SquaredLength() == 0 && contact.tangentImpulse.SquaredLength() == 0 {
 		return
 	}
-	tangent.Normalize()
+	if tangent.SquaredLength() != 0 {
+		tangent.Normalize()
+	}
 	var rACrossTangent, rBCrossTangent vector.Vec3[T] = rA, rB
 	rACrossTangent.Cross(&tangent)
 	rBCrossTangent.Cross(&tangent)
@@ -1027,8 +1096,18 @@ func resolvePosition3[T constraints.Float](contact *Contact3[T], config WorldCon
 	if contact.First.Sensor || contact.Second.Sensor {
 		return
 	}
-	var first, second *Body3[T] = contact.First, contact.Second
-	var rA, rB vector.Vec3[T] = vector.Vec3[T]{X: contact.Point.X - first.Position.X, Y: contact.Point.Y - first.Position.Y, Z: contact.Point.Z - first.Position.Z}, vector.Vec3[T]{X: contact.Point.X - second.Position.X, Y: contact.Point.Y - second.Position.Y, Z: contact.Point.Z - second.Position.Z}
+	var (
+		first, second *Body3[T]      = contact.First, contact.Second
+		rA            vector.Vec3[T] = bodyAnchorOffset3(first, contact.firstAnchor)
+		rB            vector.Vec3[T] = bodyAnchorOffset3(second, contact.secondAnchor)
+		separation    vector.Vec3[T] = second.Position
+		depth         T
+	)
+	// Recompute the remaining overlap after earlier contacts and constraints moved the bodies.
+	separation.Sub(&first.Position).Add(&rB).Sub(&rA)
+	if depth = contact.Penetration - separation.Dot(&contact.Normal) - config.PenetrationSlop; depth <= 0 {
+		return
+	}
 	var rACrossNormal, rBCrossNormal vector.Vec3[T] = rA, rB
 	rACrossNormal.Cross(&contact.Normal)
 	rBCrossNormal.Cross(&contact.Normal)
@@ -1037,10 +1116,7 @@ func resolvePosition3[T constraints.Float](contact *Contact3[T], config WorldCon
 	if denominator == 0 {
 		return
 	}
-	var magnitude T = max(contact.Penetration-config.PenetrationSlop, 0) * config.PositionCorrection / T(config.PositionIterations) / denominator
-	if contact.manifoldCount > 1 {
-		magnitude /= T(contact.manifoldCount)
-	}
+	var magnitude T = depth * config.PositionCorrection / denominator
 	if first.Type == DynamicBody {
 		first.Position.X -= contact.Normal.X * magnitude * first.inverseMass
 		first.Position.Y -= contact.Normal.Y * magnitude * first.inverseMass
